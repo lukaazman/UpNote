@@ -1,12 +1,13 @@
+import re
 import sys
 from pathlib import Path
 
 from PyQt6.QtCore import (
     QEasingCurve, QPoint, QPointF, QPropertyAnimation, QRectF, QRegularExpression,
-    QSettings, Qt, QTimer, QVariantAnimation, pyqtSignal,
+    QSettings, Qt, QTimer, QUrl, QVariantAnimation, pyqtSignal,
 )
 from PyQt6.QtGui import (
-    QAction, QActionGroup, QColor, QFont, QGuiApplication, QIcon, QKeySequence, QPainter,
+    QAction, QActionGroup, QColor, QDesktopServices, QFont, QGuiApplication, QIcon, QKeySequence, QPainter,
     QPixmap, QShortcut, QSyntaxHighlighter, QTextBlockFormat, QTextCharFormat,
     QTextCursor, QTextFormat,
 )
@@ -57,6 +58,68 @@ def system_animations_enabled():
 
 def clamp_zoom(value):
     return max(ZOOM_MIN, min(ZOOM_MAX, value))
+
+
+# Only web and mail links: a note must never be able to launch a local file or program.
+URL = r'(?:https?://|mailto:)(?:[^\s()<>`]|\([^\s()<>`]*\))+'
+MD_LINK = rf'(\[(?:[^\[\]\n]|\[[^\[\]\n]*\])*)\]\(({URL})(?:\s+"[^"\n]*")?\)'
+LINK = QRegularExpression(rf'{MD_LINK}|{URL}', QRegularExpression.PatternOption.CaseInsensitiveOption
+                          # so that \s also ends a URL at a non-breaking space
+                          | QRegularExpression.PatternOption.UseUnicodePropertiesOption)
+CODE_SPAN = QRegularExpression(r'(?<!`)(`+)(?!`)([^\n]+?)(?<!`)(\1)(?!`)')
+
+
+def matches(pattern, text):
+    it = pattern.globalMatch(text)
+    while it.hasNext():
+        yield it.next()
+
+
+def trim_url(url, text, start):
+    """Drop sentence punctuation and closing Markdown markers from the end of a bare URL.
+    start is the URL's position in text, in UTF-16 offsets."""
+    before = outside = None  # computed only if needed: doing it for every link is quadratic
+    while url:
+        last = url[-1]
+        if last in "]}":  # part of the URL only when it closes a bracket inside it
+            drop = url.count(last) > url.count("[" if last == "]" else "{")
+        elif last in "_=~^":  # valid in URLs: a marker only if one is still open before it
+            if before is None:
+                before = text.encode("utf-16-le")[:start * 2].decode("utf-16-le")
+            if last == "_":  # no _italic_ here and _private is common: direct wrap only
+                drop = before.endswith("_")
+            else:
+                if outside is None:  # earlier URLs become "x", keeping the markers around them
+                    outside = re.sub(URL, lambda m: "x" + m[0][len(m[0].rstrip("_=~^*.,;:!?'\"")):],
+                                     before, flags=re.IGNORECASE) + "x"
+                mark = re.escape(last)
+                opens = re.findall(rf"(?<![^\W_])(?<!{mark}){mark}+(?=[^\s{mark}])", outside)
+                closes = re.findall(rf"(?<=[^\s{mark}]){mark}+(?![^\W_])(?!{mark})", outside)
+                drop = len(opens) > len(closes)
+        else:
+            drop = last in ".,;:!?'\"*"
+        if not drop:
+            break
+        url = url[:-1]
+    return url
+
+
+def find_links(text):
+    """(start, end, url, label_end) of every link outside inline code, in UTF-16 offsets as
+    Qt counts. label_end is the position of "]" in a Markdown link and -1 for a bare URL."""
+    code = [(m.capturedStart(), m.capturedEnd()) for m in matches(CODE_SPAN, text)]
+    links = []
+    for m in matches(LINK, text):
+        start, end, url = m.capturedStart(), m.capturedEnd(), m.captured(2)
+        if any(a <= start < b for a, b in code):
+            continue
+        if not url:
+            url = trim_url(m.captured(), text, start)
+            end -= len(m.captured()) - len(url)
+            if not re.fullmatch(URL, url, re.IGNORECASE):  # "mailto:." must not reach Windows
+                continue
+        links.append((start, end, url, m.capturedEnd(1)))
+    return links
 
 
 def with_alpha(color, alpha):
@@ -166,8 +229,9 @@ class CenteredBackground(QWidget):
 
 
 class GlyphInvertEffect(QGraphicsEffect):
-    """Recolour editor text to the theme colour exactly where it overlaps the logo
-    glyph pixels. The viewport is transparent, so its source pixmap is text only."""
+    """Recolour editor content to the theme colour exactly where it overlaps the logo
+    glyph pixels. The viewport is transparent, so its source pixmap holds only the text
+    and the code block boxes."""
 
     def __init__(self, background, viewport):
         super().__init__(viewport)
@@ -208,8 +272,8 @@ class GlyphInvertEffect(QGraphicsEffect):
 
 class MarkdownHighlighter(QSyntaxHighlighter):
     HEADING_SCALE = {1: 2.0, 2: 1.8125, 3: 1.75, 4: 1.525, 5: 1.325, 6: 1.15}
-    FENCE = QRegularExpression(r"^\s*(```|~~~)")
-    IN_FENCE = 1
+    # Captures the fence itself; ```x``` on one line is inline code, not a fence.
+    FENCE = QRegularExpression(r"^\s*(`{3,}(?=[^`]*$)|~{3,})")
 
     def __init__(self, document):
         super().__init__(document)
@@ -237,6 +301,7 @@ class MarkdownHighlighter(QSyntaxHighlighter):
 
         self.code = QTextCharFormat()
         self.code.setFontFamilies([CODE_FONT, "monospace"])
+        self.code_block = QTextCharFormat(self.code)  # its background is painted by Editor
         self.code.setBackground(with_alpha(accent, 0.22))
 
         highlight = QTextCharFormat()
@@ -252,7 +317,7 @@ class MarkdownHighlighter(QSyntaxHighlighter):
         self.rules = [
             (QRegularExpression(r'(?<!\*)(\*)(?!\s)([^*\n]+?)(?<!\s)(\*)(?!\*)'), [m, italic, m]),
             (QRegularExpression(r'(?<!\*)(\*\*)(?!\s)([^*\n]+?)(?<!\s)(\*\*)(?!\*)'), [m, bold, m]),
-            (QRegularExpression(r'(?<!`)(`)(?!\s)([^`\n]+?)(?<!\s)(`)(?!`)'), [m, self.code, m]),
+            (CODE_SPAN, [m, self.code, m]),
             (QRegularExpression(r'(?<![=])(==)(?!\s)([^=\n]+?)(?<!\s)(==)(?![=])'), [m, highlight, m]),
             (QRegularExpression(r'(?<!~)(~)(?!\s)([^~\n]+?)(?<!\s)(~)(?!~)'), [m, sub, m]),
             (QRegularExpression(r'(?<!\^)(\^)(?!\s)([^^\n]+?)(?<!\s)(\^)(?!\^)'), [m, sup, m]),
@@ -273,24 +338,44 @@ class MarkdownHighlighter(QSyntaxHighlighter):
             self.rules.append((QRegularExpression(rf'^(#{{{level}}})\s+(.+)$'), [hashes, text]))
 
     def highlightBlock(self, text):
-        in_fence = self.previousBlockState() == self.IN_FENCE
-        if self.FENCE.match(text).hasMatch():
+        # Block state inside a fence is 2 * fence length, plus 1 for ~; otherwise 0 (or -1).
+        state = self.previousBlockState()
+        opening = self.FENCE.match(text).captured(1)
+        closing = False
+        if state > 0:
+            char, line = "~" if state % 2 else "`", text.strip()
+            closing = len(line) >= state // 2 and line == char * len(line)
+        if closing or (state <= 0 and opening):
             fence = QTextCharFormat(self.marker)
             fence.setFontFamilies([CODE_FONT, "monospace"])
             self.setFormat(0, len(text), fence)
-            self.setCurrentBlockState(0 if in_fence else self.IN_FENCE)
+            self.setCurrentBlockState(0 if closing else 2 * len(opening) + (opening[0] == "~"))
             return
-        if in_fence:
-            self.setFormat(0, len(text), self.code)
-            self.setCurrentBlockState(self.IN_FENCE)
+        if state > 0:
+            self.setFormat(0, len(text), self.code_block)
+            self.setCurrentBlockState(state)
             return
         self.setCurrentBlockState(0)
         for pattern, formats in self.rules:
-            it = pattern.globalMatch(text)
-            while it.hasNext():
-                match = it.next()
+            for match in matches(pattern, text):
                 for i in range(1, min(match.lastCapturedIndex(), len(formats)) + 1):
                     self.setFormat(match.capturedStart(i), match.capturedLength(i), formats[i - 1])
+        for start, end, _, label_end in find_links(text):
+            self._format_link(start, end, label_end)
+
+    def _format_link(self, start, end, label_end):
+        """Underline the label (or the bare URL) and dim the Markdown around it. Formats are
+        merged per character so headings, bold and ==highlight== survive."""
+        for i in range(start, end):
+            fmt = self.format(i)
+            shown = label_end < 0 or start < i < label_end
+            if label_end < 0 or not shown:  # ~ and ^ inside a URL are not sub/superscript
+                fmt.setVerticalAlignment(QTextCharFormat.VerticalAlignment.AlignNormal)
+            if shown:
+                fmt.setFontUnderline(True)
+            if fmt.background().color() != QColor(self.colors["text"]):  # not inside ==highlight==
+                fmt.setForeground(QColor(self.colors["text"]) if shown else self.marker.foreground())
+            self.setFormat(i, 1, fmt)
 
 
 class Editor(QTextEdit):
@@ -303,6 +388,74 @@ class Editor(QTextEdit):
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.viewport().setAutoFillBackground(False)
+        self.viewport().setMouseTracking(True)
+        self.code_fill = QColor()
+        self.document().contentsChanged.connect(self.viewport().update)
+
+    def code_block_rects(self):
+        """One full-width rectangle per fenced block, in document coordinates."""
+        layout = self.document().documentLayout()
+        rects, box = [], None
+        block = self.document().begin()
+        while block.isValid():  # shortcut: walks every block per paint; cache if huge notes lag
+            inside = block.userState() > 0
+            if inside or box is not None:  # the closing fence still belongs to the box
+                bounds = layout.blockBoundingRect(block)
+                bounds.setLeft(0)
+                bounds.setWidth(self.viewport().width())
+                box = bounds if box is None else box.united(bounds)
+            if box is not None and not inside:
+                rects.append(box)
+                box = None
+            block = block.next()
+        if box is not None:  # fence not closed yet
+            rects.append(box)
+        return rects
+
+    def paintEvent(self, event):
+        painter = QPainter(self.viewport())
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.translate(-self.horizontalScrollBar().value(), -self.verticalScrollBar().value())
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(self.code_fill)
+        for rect in self.code_block_rects():
+            painter.drawRoundedRect(rect, 6, 6)
+        painter.end()
+        super().paintEvent(event)
+
+    def link_at(self, pos):
+        """URL under a viewport position, or None."""
+        point = QPointF(pos.x() + self.horizontalScrollBar().value(),
+                        pos.y() + self.verticalScrollBar().value())
+        hit = self.document().documentLayout().hitTest(point, Qt.HitTestAccuracy.ExactHit)
+        if hit < 0:
+            return None
+        block = self.document().findBlock(hit)
+        if block.userState() > 0:
+            return None
+        column = hit - block.position()
+        return next((url for start, end, url, _ in find_links(block.text()) if start <= column < end), None)
+
+    def keyReleaseEvent(self, event):
+        if event.key() == Qt.Key.Key_Control:  # no mouse move may follow to reset the hand
+            self.viewport().setCursor(Qt.CursorShape.IBeamCursor)
+        super().keyReleaseEvent(event)
+
+    def mousePressEvent(self, event):
+        if (event.button() == Qt.MouseButton.LeftButton
+                and event.modifiers() & Qt.KeyboardModifier.ControlModifier):
+            url = self.link_at(event.position().toPoint())
+            if url:
+                QDesktopServices.openUrl(QUrl(url))
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        super().mouseMoveEvent(event)
+        over = (event.modifiers() & Qt.KeyboardModifier.ControlModifier
+                and self.link_at(event.position().toPoint()))
+        self.viewport().setCursor(Qt.CursorShape.PointingHandCursor if over else Qt.CursorShape.IBeamCursor)
 
     def update_margins(self):
         """Original layout: 12.5 % spacer on each side plus a little padding."""
@@ -473,6 +626,7 @@ class MarkdownEditor(QMainWindow):
             self.background.set_theme_color(colors["bg"])
             self.invert.color = QColor(colors["bg"])
             self.highlighter.configure(text_px, colors)
+            self.editor.code_fill = with_alpha(colors["accent"], 0.22)
             self.editor.update_margins()
             self.invert.update()
 

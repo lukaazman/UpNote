@@ -2,13 +2,14 @@
 
 A lightweight Markdown editor for Windows. Markdown is styled live in the same
 text box you type in: headings, bold, italic, inline code, fenced code blocks,
-highlights, sub- and superscript.
+highlights, sub- and superscript, links.
 
 Download the [latest release](https://github.com/lukaazman/UpNote/releases/latest).
 
 ## Features
 
 - Live in-editor Markdown styling, including ``` fenced code blocks
+- `[text](url)` and bare web or mail links are underlined; Ctrl+click opens them
 - Light or Dark theme (starts in your Windows theme until you pick one), with a short crossfade
 - Text turns the theme colour where it passes over the logo
 - Comfortable side margins around the text

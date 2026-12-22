@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Links: `[text](url)` and bare http, https and mailto links are underlined and open with Ctrl+click.
+- Fenced code blocks are drawn as one full-width box, empty lines included.
+- Fixed: ```` ```code``` ```` on one line turned the rest of the document into a code block.
+- Fixed: a code block now closes only with a fence of the same character and at least the
+  same length, so ```` ``` ```` can be shown inside a longer fence.
+
 ## UpNote 1.1.0
 
 - Redesigned logo and background: the arrow and N are redrawn as clean vector
