@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## UpNote 1.2.0
 
 - Links: `[text](url)` and bare http, https and mailto links are underlined and open with Ctrl+click.
 - Fenced code blocks are drawn as one full-width box, empty lines included.

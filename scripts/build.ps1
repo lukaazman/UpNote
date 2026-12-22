@@ -1,6 +1,6 @@
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
-$version = if ($args.Count -gt 0) { $args[0] } else { "1.1.0" }
+$version = if ($args.Count -gt 0) { $args[0] } else { "1.2.0" }
 $python = Join-Path $root ".venv\Scripts\python.exe"
 if (-not (Test-Path -LiteralPath $python)) {
     py -3.12 -m venv (Join-Path $root ".venv")

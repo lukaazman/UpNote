@@ -37,7 +37,7 @@ Zoom scales the text and the menu bar together.
 ## Build from source
 
 ```powershell
-scripts\build.ps1 1.1.0
+scripts\build.ps1 1.2.0
 ```
 
 The script creates `.venv` with Python 3.12 if needed, builds a single
